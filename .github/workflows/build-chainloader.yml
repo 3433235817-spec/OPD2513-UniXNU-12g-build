@@ -1,0 +1,108 @@
+name: Build OPD2513 chainloader (BDS -> uefi-iceland, FDT /chosen handoff)
+
+on:
+  workflow_dispatch:
+    inputs:
+      images_run:
+        description: "Run id of the successful 12g build (artifact iceland-12g-images-*)"
+        required: true
+        default: "53109279673"
+        type: string
+      pack_payload:
+        description: "Also pack payload.img into UNXNFAT1 (builds EDK2 TianoCompress)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  chainloader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out this board repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (clang + lld-link + make)
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld build-essential uuid-dev
+          clang --version | head -n 1
+          lld-link --version
+
+      - name: Download iceland-12g-images artifact from the build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.images_run }}"
+          NAME=$(gh api "repos/${{ github.repository }}/actions/runs/$RUN/artifacts" \
+                 --jq '.artifacts[] | select(.name | startswith("iceland-12g-images")) | .name' | head -n 1)
+          echo "artifact: $NAME"
+          gh run download "$RUN" -R "${{ github.repository }}" -n "$NAME" -D "$GITHUB_WORKSPACE/images"
+          ls -l images
+
+      - name: Extract SILICIUM_UEFI.fd from boot.img
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/12g/extract_fd_from_boot.py images/boot.img dist/SILICIUM_UEFI.fd
+          sha256sum dist/SILICIUM_UEFI.fd
+
+      - name: Build OpdChainloader.efi
+        run: |
+          set -euo pipefail
+          make -C tools/chainloader CC=clang LD=lld-link
+          cp tools/chainloader/OpdChainloader.efi dist/
+          ls -l dist/OpdChainloader.efi
+          python3 - <<'PY'
+          import struct
+          b = open('dist/OpdChainloader.efi', 'rb').read()
+          assert b[:2] == b'MZ', 'not a PE'
+          pe = struct.unpack_from('<I', b, 0x3C)[0]
+          assert b[pe:pe+4] == b'PE\0\0', 'missing PE signature'
+          machine = struct.unpack_from('<H', b, pe + 4)[0]
+          assert machine == 0xAA64, f'machine {machine:#x} != AARCH64'
+          print(f'PE32+ AArch64 OK, {len(b)} bytes, entry {struct.unpack_from("<I", b, pe+40)[0]:#x}')
+          PY
+
+      - name: Build EDK2 TianoCompress (UEFI compression encoder)
+        if: ${{ inputs.pack_payload }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git "$RUNNER_TEMP/edk2"
+          cd "$RUNNER_TEMP/edk2"
+          git sparse-checkout set BaseTools/Source/C
+          make -C BaseTools/Source/C -j"$(nproc)"
+          ls -l BaseTools/Source/C/bin/TianoCompress
+
+      - name: Pack payload.img into UNXNFAT1 (uefi-chunks)
+        if: ${{ inputs.pack_payload }}
+        run: |
+          set -euo pipefail
+          python3 scripts/12g/pack_unxnfat1.py images/payload.img dist/payload.packed \
+            "$RUNNER_TEMP/edk2/BaseTools/Source/C/bin/TianoCompress"
+          ls -l dist/payload.packed
+
+      - name: Stage outputs and checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload chainloader bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-chainloader-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
