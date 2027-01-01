@@ -81,7 +81,8 @@ jobs:
           git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git "$RUNNER_TEMP/edk2"
           cd "$RUNNER_TEMP/edk2"
           git sparse-checkout set BaseTools/Source/C MdePkg/Include
-          make -C BaseTools/Source/C -j"$(nproc)"
+          make -C BaseTools/Source/C/Common -j"$(nproc)"
+          make -C BaseTools/Source/C/TianoCompress -j"$(nproc)"
           ls -l BaseTools/Source/C/bin/TianoCompress
 
       - name: Pack payload.img into UNXNFAT1 (uefi-chunks)
